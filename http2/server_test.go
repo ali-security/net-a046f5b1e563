@@ -1289,6 +1289,11 @@ func TestServer_Send_RstStream_After_Bogus_WindowUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.wantRSTStream(1, ErrCodeFlowControl)
+	// Connection is still alive, even if the stream has been reset.
+	if err := st.fr.WritePing(false, [8]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	st.wantPing()
 }
 
 // testServerPostUnblock sends a hanging POST with unsent data to handler,
@@ -4262,5 +4267,182 @@ func TestServerContinuationAfterInvalidHeader(t *testing.T) {
 	}
 	if !sawGoAway {
 		t.Errorf("connection closed with no GOAWAY frame; want one")
+	}
+}
+
+// "An endpoint MUST treat a change to SETTINGS_INITIAL_WINDOW_SIZE
+// that causes any flow-control window to exceed the maximum size as
+// a connection error (Section 5.4.1) of type FLOW_CONTROL_ERROR."
+// -- https://www.rfc-editor.org/rfc/rfc9113.html#section-6.9.2-7
+func TestServerSettingsFlowControlUpdateBeyondLimit(t *testing.T) {
+	writeBody := make(chan struct{})
+	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		select {
+		case <-writeBody:
+		case <-r.Context().Done():
+			return
+		}
+		w.Write([]byte("hello"))
+		w.(http.Flusher).Flush()
+	})
+	defer st.Close()
+	st.greet()
+
+	st.writeHeaders(HeadersFrameParam{
+		StreamID:      1, // clients send odd numbers
+		BlockFragment: st.encodeHeader(":method", "POST"),
+		EndStream:     false, // data coming
+		EndHeaders:    true,
+	})
+	st.wantHeaders()
+
+	// Give this stream some additional flow control.
+	const windowIncrease = 1000
+	if err := st.fr.WriteWindowUpdate(1, windowIncrease); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adjust the initial flow control window. The stream is now over the limit.
+	const maxWindowSize = (1 << 31) - 1 // RFC 9113, 6.9.1
+	const maxInitialWindowSize = maxWindowSize - windowIncrease
+	if err := st.fr.WriteSettings(Setting{SettingInitialWindowSize, maxInitialWindowSize + 1}); err != nil {
+		t.Fatal(err)
+	}
+	st.wantSettingsAck()
+
+	// We detect this condition lazily. Write something to the stream so we notice.
+	close(writeBody)
+
+	gf := st.wantGoAway()
+	if gf.ErrCode != ErrCodeFlowControl {
+		t.Errorf("GOAWAY error code = %v; want %v", gf.ErrCode, ErrCodeFlowControl)
+	}
+	if gf.LastStreamID != 1 {
+		t.Errorf("GOAWAY last stream ID = %v; want 1", gf.LastStreamID)
+	}
+}
+
+// Counterpart to TestServerSettingsFlowControlUpdateBeyondLimit:
+// A SETTINGS update which doesn't quite put a stream over the flow control limit.
+func TestServerSettingsFlowControlUpdateWithinLimit(t *testing.T) {
+	writeBody := make(chan struct{})
+	exitHandler := make(chan struct{})
+	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush()
+		select {
+		case <-writeBody:
+		case <-r.Context().Done():
+			return
+		}
+		w.Write([]byte("hello"))
+		w.(http.Flusher).Flush()
+		select {
+		case <-exitHandler:
+		case <-r.Context().Done():
+		}
+	})
+	defer st.Close()
+	defer close(exitHandler)
+	st.greet()
+
+	st.writeHeaders(HeadersFrameParam{
+		StreamID:      1, // clients send odd numbers
+		BlockFragment: st.encodeHeader(":method", "POST"),
+		EndStream:     false, // data coming
+		EndHeaders:    true,
+	})
+	st.wantHeaders()
+
+	// Give this stream some additional flow control.
+	const windowIncrease = 1000
+	if err := st.fr.WriteWindowUpdate(1, windowIncrease); err != nil {
+		t.Fatal(err)
+	}
+
+	// Adjust the initial flow control window. The stream is just within the limit.
+	const maxWindowSize = (1 << 31) - 1 // RFC 9113, 6.9.1
+	const maxInitialWindowSize = maxWindowSize - windowIncrease
+	if err := st.fr.WriteSettings(Setting{SettingInitialWindowSize, maxInitialWindowSize}); err != nil {
+		t.Fatal(err)
+	}
+	st.wantSettingsAck()
+
+	close(writeBody)
+	df := st.wantData()
+	if df.StreamID != 1 {
+		t.Errorf("DATA stream ID = %v; want 1", df.StreamID)
+	}
+	if got, want := string(df.Data()), "hello"; got != want {
+		t.Errorf("DATA = %q; want %q", got, want)
+	}
+
+	// Connection is still alive.
+	if err := st.fr.WritePing(false, [8]byte{}); err != nil {
+		t.Fatal(err)
+	}
+	st.wantPing()
+}
+
+// A SETTINGS_INITIAL_WINDOW_SIZE change must not make the server adjust
+// every open stream: the new value is recorded once on the connection and
+// each stream's send window is derived from it when the stream writes.
+// Otherwise a peer holding many streams open can make each SETTINGS frame
+// cost O(streams) work on the server.
+func TestServerSettingsInitialWindowSizeDoesNotAdjustStreams(t *testing.T) {
+	const numStreams = 10
+	const newInitialWindowSize = 1000
+	inHandler := make(chan struct{}, numStreams)
+	release := make(chan struct{})
+	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
+		inHandler <- struct{}{}
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	defer st.Close()
+	defer close(release)
+	st.greet()
+
+	for i := 0; i < numStreams; i++ {
+		st.writeHeaders(HeadersFrameParam{
+			StreamID:      uint32(2*i + 1), // clients send odd numbers
+			BlockFragment: st.encodeHeader(":method", "POST"),
+			EndStream:     false, // keep it open
+			EndHeaders:    true,
+		})
+		<-inHandler
+	}
+
+	if err := st.fr.WriteSettings(Setting{SettingInitialWindowSize, newInitialWindowSize}); err != nil {
+		t.Fatal(err)
+	}
+	st.wantSettingsAck()
+
+	errc := make(chan error, 1)
+	st.sc.serveMsgCh <- func(int) {
+		if got := st.sc.flow.initial; got != newInitialWindowSize {
+			errc <- fmt.Errorf("conn initial window = %d; want %d", got, newInitialWindowSize)
+			return
+		}
+		if got := len(st.sc.streams); got != numStreams {
+			errc <- fmt.Errorf("%d open streams; want %d", got, numStreams)
+			return
+		}
+		for id, s := range st.sc.streams {
+			if s.flow.delta != 0 {
+				errc <- fmt.Errorf("stream %d: window delta = %d after SETTINGS; want 0 (stream must not be adjusted)", id, s.flow.delta)
+				return
+			}
+			if got, ok := s.flow.available(); !ok || got != newInitialWindowSize {
+				errc <- fmt.Errorf("stream %d: available = %d, %v; want %d, true", id, got, ok, newInitialWindowSize)
+				return
+			}
+		}
+		errc <- nil
+	}
+	if err := <-errc; err != nil {
+		t.Fatal(err)
 	}
 }
