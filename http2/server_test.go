@@ -3269,6 +3269,180 @@ func testServerWritesTrailers(t *testing.T, withFlush bool) {
 	})
 }
 
+// test that trailers declared more than once are only sent once, in sorted order
+func TestServerWritesDuplicateTrailers_WithFlush(t *testing.T) {
+	testServerWritesDuplicateTrailers(t, true)
+}
+func TestServerWritesDuplicateTrailers_WithoutFlush(t *testing.T) {
+	testServerWritesDuplicateTrailers(t, false)
+}
+
+func testServerWritesDuplicateTrailers(t *testing.T, withFlush bool) {
+	testServerResponse(t, func(w http.ResponseWriter, r *http.Request) error {
+		w.Header().Set("Trailer", "Server-Trailer-B, server-trailer-a, Server-Trailer-B")
+		w.Header().Add("Trailer", "SERVER-TRAILER-A, Server-Trailer-C")
+		w.Header().Add("Trailer", "Server-Trailer-B")
+
+		io.WriteString(w, "Hello")
+		if withFlush {
+			w.(http.Flusher).Flush()
+		}
+		w.Header().Set("Server-Trailer-A", "valuea")
+		w.Header().Set("Server-Trailer-B", "valueb")
+		w.Header().Set("Server-Trailer-C", "valuec")
+		// Undeclared trailers which duplicate declared trailers
+		// and each other:
+		w.Header().Set("Trailer:Server-Trailer-C", "valuec2")
+		w.Header().Set("Trailer:server-trailer-d", "valued")
+		w.Header().Set("Trailer:SERVER-TRAILER-D", "valued")
+		return nil
+	}, func(st *serverTester) {
+		getSlash(st)
+		hf := st.wantHeaders()
+		if hf.StreamEnded() {
+			t.Fatal("response HEADERS had END_STREAM")
+		}
+		df := st.wantData()
+		if string(df.Data()) != "Hello" {
+			t.Fatalf("Client read %q; want Hello", df.Data())
+		}
+		if df.StreamEnded() {
+			t.Fatalf("data frame had STREAM_ENDED")
+		}
+		tf := st.wantHeaders() // for the trailers
+		if !tf.StreamEnded() {
+			t.Fatalf("trailers HEADERS lacked END_STREAM")
+		}
+		if !tf.HeadersEnded() {
+			t.Fatalf("trailers HEADERS lacked END_HEADERS")
+		}
+		wanth := [][2]string{
+			{"server-trailer-a", "valuea"},
+			{"server-trailer-b", "valueb"},
+			{"server-trailer-c", "valuec2"},
+			{"server-trailer-d", "valued"},
+		}
+		goth := st.decodeHeader(tf.HeaderBlockFragment())
+		if !reflect.DeepEqual(goth, wanth) {
+			t.Errorf("Trailer mismatch.\n got: %v\nwant: %v", goth, wanth)
+		}
+	})
+}
+
+// test that a handler declaring a very large number of trailers, as
+// httputil.ReverseProxy does when relaying a malicious backend's
+// response, does not make the server spend quadratic time
+// deduplicating them.
+func TestServerWritesManyTrailers(t *testing.T) {
+	const (
+		numTrailers = 200000
+		numFlushes  = 100
+		maxDuration = 15 * time.Second
+	)
+	keys := make([]string, numTrailers)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("X-Trailer-%06d", i)
+	}
+	st := newServerTester(t, func(w http.ResponseWriter, r *http.Request) {
+		// Announce the trailers in the header, like ReverseProxy does.
+		w.Header().Add("Trailer", strings.Join(keys, ", "))
+		for i := 0; i < numFlushes; i++ {
+			io.WriteString(w, "x")
+			w.(http.Flusher).Flush()
+		}
+		for _, k := range keys {
+			w.Header().Set(k, "v")
+		}
+		// Undeclared trailers duplicating declared ones, like
+		// ReverseProxy sends for trailers absent from the header.
+		w.Header().Set(TrailerPrefix+keys[0], "v")
+		w.Header().Set(TrailerPrefix+strings.ToLower(keys[1]), "v")
+	}, optOnlyServer, optQuiet)
+	defer st.Close()
+
+	tr := &Transport{TLSClientConfig: tlsConfigInsecure, MaxHeaderListSize: 64 << 20}
+	defer tr.CloseIdleConnections()
+
+	type result struct {
+		trailer http.Header
+		body    []byte
+		err     error
+	}
+	resc := make(chan result, 1)
+	start := time.Now()
+	go func() {
+		req, err := http.NewRequest("GET", st.ts.URL, nil)
+		if err != nil {
+			resc <- result{err: err}
+			return
+		}
+		res, err := tr.RoundTrip(req)
+		if err != nil {
+			resc <- result{err: err}
+			return
+		}
+		defer res.Body.Close()
+		body, err := ioutil.ReadAll(res.Body)
+		resc <- result{trailer: res.Trailer, body: body, err: err}
+	}()
+
+	var res result
+	select {
+	case res = <-resc:
+	case <-time.After(maxDuration):
+		st.ts.CloseClientConnections()
+		t.Fatalf("response with %d trailers not received after %v", numTrailers, maxDuration)
+	}
+	t.Logf("response with %d trailers received in %v", numTrailers, time.Since(start))
+	if res.err != nil {
+		t.Fatal(res.err)
+	}
+	if got, want := string(res.body), strings.Repeat("x", numFlushes); got != want {
+		t.Errorf("body = %q; want %q", got, want)
+	}
+	if got := len(res.trailer); got != numTrailers {
+		t.Fatalf("got %d trailers; want %d", got, numTrailers)
+	}
+	for _, k := range keys {
+		if vv := res.trailer[k]; len(vv) != 1 || vv[0] != "v" {
+			t.Fatalf("trailer %q = %q; want [\"v\"]", k, vv)
+		}
+	}
+}
+
+func TestCompactSortedStrings(t *testing.T) {
+	tests := []struct {
+		in, want []string
+	}{
+		{nil, nil},
+		{[]string{}, []string{}},
+		{[]string{"a"}, []string{"a"}},
+		{[]string{"a", "a"}, []string{"a"}},
+		{[]string{"a", "b", "c"}, []string{"a", "b", "c"}},
+		{[]string{"a", "a", "b", "b", "b", "c"}, []string{"a", "b", "c"}},
+		{[]string{"a", "b", "b", "c", "c", "c", "d"}, []string{"a", "b", "c", "d"}},
+	}
+	for _, tt := range tests {
+		in := append([]string(nil), tt.in...)
+		got := compactSortedStrings(in)
+		if len(got) != len(tt.want) {
+			t.Errorf("compactSortedStrings(%q) = %q; want %q", tt.in, got, tt.want)
+			continue
+		}
+		for i := range got {
+			if got[i] != tt.want[i] {
+				t.Errorf("compactSortedStrings(%q) = %q; want %q", tt.in, got, tt.want)
+				break
+			}
+		}
+		for i := len(got); i < len(in); i++ {
+			if in[i] != "" {
+				t.Errorf("compactSortedStrings(%q) left obsolete element %d = %q; want zeroed", tt.in, i, in[i])
+			}
+		}
+	}
+}
+
 // validate transmitted header field names & values
 // golang.org/issue/14048
 func TestServerDoesntWriteInvalidHeaders(t *testing.T) {
