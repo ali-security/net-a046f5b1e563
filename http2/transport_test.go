@@ -4310,3 +4310,79 @@ func testTransportBodyReadError(t *testing.T, body []byte) {
 
 func TestTransportBodyReadError_Immediately(t *testing.T) { testTransportBodyReadError(t, nil) }
 func TestTransportBodyReadError_Some(t *testing.T)        { testTransportBodyReadError(t, []byte("123")) }
+
+// TestTransportRejectsInvalidSettings verifies that the Transport rejects a
+// SETTINGS frame carrying an invalid value (here SETTINGS_MAX_FRAME_SIZE=0)
+// with a connection error, rather than applying it. Previously such a frame
+// could leave the connection in a state that hangs indefinitely
+// (https://go.dev/issue/78476).
+func TestTransportRejectsInvalidSettings(t *testing.T) {
+	var buf bytes.Buffer
+	fr := NewFramer(&buf, &buf)
+	if err := fr.WriteSettings(Setting{ID: SettingMaxFrameSize, Val: 0}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sf, ok := f.(*SettingsFrame)
+	if !ok {
+		t.Fatalf("read %T, want *SettingsFrame", f)
+	}
+
+	rl := &clientConnReadLoop{cc: &ClientConn{}}
+	if err := rl.processSettings(sf); err == nil {
+		t.Fatal("processSettings accepted SETTINGS_MAX_FRAME_SIZE=0; want a connection error")
+	}
+}
+
+// TestTransportDoNotHangOnZeroMaxFrameSize verifies that a request with a body
+// fails promptly, rather than hanging forever writing empty DATA frames, when
+// the server advertises SETTINGS_MAX_FRAME_SIZE=0 (https://go.dev/issue/78476).
+func TestTransportDoNotHangOnZeroMaxFrameSize(t *testing.T) {
+	ct := newClientTester(t)
+	ct.client = func() error {
+		req, _ := http.NewRequest("POST", "https://dummy.tld/", strings.NewReader("body"))
+		errc := make(chan error, 1)
+		go func() {
+			res, err := ct.tr.RoundTrip(req)
+			if err == nil {
+				res.Body.Close()
+				errc <- errors.New("RoundTrip succeeded; want error after SETTINGS_MAX_FRAME_SIZE=0")
+				return
+			}
+			errc <- nil
+		}()
+		select {
+		case err := <-errc:
+			return err
+		case <-time.After(10 * time.Second):
+			ct.cc.Close() // unblock the hung writer
+			return errors.New("RoundTrip hung after SETTINGS_MAX_FRAME_SIZE=0")
+		}
+	}
+	ct.server = func() error {
+		buf := make([]byte, len(ClientPreface))
+		if _, err := io.ReadFull(ct.sc, buf); err != nil {
+			return fmt.Errorf("reading client preface: %v", err)
+		}
+		f, err := ct.fr.ReadFrame()
+		if err != nil {
+			return fmt.Errorf("reading client settings frame: %v", err)
+		}
+		if _, ok := f.(*SettingsFrame); !ok {
+			return fmt.Errorf("wanted client settings frame; got %v", f)
+		}
+		if err := ct.fr.WriteSettings(Setting{ID: SettingMaxFrameSize, Val: 0}); err != nil {
+			return err
+		}
+		// Drain until the client tears down the connection.
+		for {
+			if _, err := ct.fr.ReadFrame(); err != nil {
+				return nil
+			}
+		}
+	}
+	ct.run()
+}
